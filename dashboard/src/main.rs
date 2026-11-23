@@ -593,7 +593,30 @@ impl Desk {
         self.status = "Closing the browser.".to_string();
     }
 
-    fn import_results(&mut self, batch: ImportBatch) {
+    fn import_results(&mut self, mut batch: ImportBatch) {
+        let rows = std::mem::take(&mut batch.receiving);
+        if !rows.is_empty() {
+            let mut count = 0;
+            let mut seen: Vec<&'static str> = Vec::new();
+            for row in rows {
+                let Some(known) = terminal(&row.terminal) else {
+                    continue;
+                };
+                self.upsert_receiving(&row.date, row.shift, known.id, row.line, row.size, row.status);
+                if !seen.contains(&known.name) {
+                    seen.push(known.name);
+                }
+                count += 1;
+            }
+            self.persist();
+            self.status = format!(
+                "eModal receiving: {count} rows updated for {}.",
+                if seen.is_empty() { "no known terminal".to_string() } else { seen.join(", ") }
+            );
+            if batch.results.is_empty() {
+                return;
+            }
+        }
         let Some((known, _)) = portal(&batch.terminal_id) else {
             self.status = "Browser returned a terminal this desk does not know.".to_string();
             return;
@@ -728,6 +751,17 @@ impl Desk {
 
     /// Capture every terminal whose schedule the desk can read, unless done in the last 30 minutes.
     fn capture_receiving(&mut self, force: bool) {
+        // eModal lists every eModal terminal's receiving; read it when signed in.
+        if force
+            && self
+                .browser
+                .get(EMODAL)
+                .is_some_and(|slot| slot.state(now_secs()) == BrowserState::Online)
+        {
+            if let Err(err) = self.browser.read_receiving(EMODAL) {
+                self.status = err;
+            }
+        }
         let now = now_secs();
         for id in SCHEDULE_READERS {
             let fresh = self

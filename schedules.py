@@ -4,7 +4,8 @@ Each row is {"date": "YYYY-MM-DD", "shift": "1st"|"2nd", "line": <name>,
 "size": "twenty"|"forty"|"forty_hc"|"forty_five",
 "status": "receiving"|"dual_only"|"not_receiving"}, the same shape the
 dashboard stores. ITS, TraPac and APM (its daily PDF) are read; other
-terminals return [].
+terminals return []. eModal's Empty Return Instructions (signed in) covers
+every eModal terminal at once; those rows also carry a "terminal" id.
 """
 
 from __future__ import annotations
@@ -317,6 +318,201 @@ def read_its(page) -> list[dict]:
     return parse_its_grid([[(text, int(span)) for text, span in row] for row in grid])
 
 
+# ---- eModal: Empty Return Instructions (all eModal terminals at once) --------
+# availability.emodal.com/ViewEmptyReturnInst, signed in. One panel per line
+# ("LineName_<CODE>" heading, "Line_div<CODE>" body); in each, a table with a
+# size header row (each size spans a 1st and 2nd shift column), a shift row,
+# then one row per terminal with OPEN / CLOSED / DUAL ... per cell.
+
+EMODAL_RETURN_URL = "https://availability.emodal.com/ViewEmptyReturnInst"
+
+# Line codes eModal shows -> dashboard names. Unknown codes are kept as typed.
+EMODAL_LINES = {
+    **LINE_NAMES,
+    "MSCU": "MSC", "MEDU": "MSC", "MAEU": "Maersk", "SEAU": "Maersk", "SUDU": "Maersk",
+    "CMDU": "CMA CGM", "APLU": "CMA CGM", "ANNU": "CMA CGM", "COSU": "COSCO", "OOLU": "OOCL",
+    "EISU": "Evergreen", "EVG": "Evergreen", "HLCU": "Hapag-Lloyd", "HDMU": "HMM",
+    "ONEY": "ONE", "YMLU": "Yang Ming", "ZIMU": "ZIM", "WHLC": "Wan Hai", "SMLM": "SM Line",
+    "MATS": "Matson",
+}
+
+# eModal terminal names -> desk terminal ids (first match wins).
+EMODAL_TERMINALS = (
+    ("TOTAL TERMINAL", "tti"), ("TTI", "tti"),
+    ("PACIFIC CONTAINER", "pct"), ("PCT", "pct"),
+    ("PIER A", "piera"), ("PIERA", "piera"), ("SSA", "piera"),
+    ("EVERPORT", "ets"), ("ETS", "ets"),
+    ("TRAPAC", "trapac"),
+    ("ITS", "its"), ("INTERNATIONAL TRANSPORTATION", "its"),
+    ("YUSEN", "yti"), ("YTI", "yti"),
+    ("FENIX", "fenix"), ("WBCT", "wbct"), ("WEST BASIN", "wbct"),
+    ("LBCT", "lbct"), ("APM", "apm"),
+)
+
+EMODAL_SIZES = {"20' STD": "twenty", "40' STD": "forty", "40' HC": "forty_hc", "45' HC": "forty_five"}
+
+READ_EMODAL_JS = """() => [...document.querySelectorAll('[id^="LineName_"]')].map(head => {
+    const code = head.id.slice('LineName_'.length);
+    const body = document.getElementById('Line_div' + code);
+    const tables = body ? [...body.querySelectorAll('table')] : [];
+    return {
+        line: code,
+        tables: tables.map(t => [...t.rows].map(r => [...r.cells].map(c =>
+            [(c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim(), c.colSpan || 1]))),
+    };
+})"""
+
+
+def emodal_terminal(cell: str) -> str | None:
+    """Desk terminal id for an eModal terminal cell ("ITSITS Shift Legend: ..." -> "its")."""
+    name = " ".join(cell.split("Shift Legend")[0].split()).upper()
+    half = len(name) // 2
+    if len(name) % 2 == 0 and name[:half] == name[half:]:
+        name = name[:half]  # name and its tooltip title run together
+    for key, terminal_id in EMODAL_TERMINALS:
+        if name == key or name.startswith(key + " ") or name.startswith(key + "-") or (len(key) > 4 and key in name):
+            return terminal_id
+    return None
+
+
+def emodal_status(text: str) -> str | None:
+    value = " ".join(text.upper().split())
+    if "DUAL" in value:
+        return "dual_only"
+    if value.startswith("OPEN") or value.startswith("YES"):
+        return "receiving"
+    if value.startswith("CLOSED") or value.startswith("NO"):
+        return "not_receiving"
+    return None
+
+
+def parse_emodal_returns(blocks: list[dict], date: str) -> list[dict]:
+    """Rows for the receiving board, each with its "terminal" id."""
+    rows: list[dict] = []
+    for block in blocks:
+        code = str(block.get("line", "")).strip().upper()
+        line = EMODAL_LINES.get(code, code)
+        if not line:
+            continue
+        for table in block.get("tables") or []:
+            header = next((r for r in table if any(EMODAL_SIZES.get(" ".join(str(c[0]).upper().split())) or "STD" in str(c[0]).upper() for c in r)), None)
+            shifts_row = next((r for r in table if r and str(r[0][0]).strip().lower() == "terminal"), None)
+            if not header or not shifts_row:
+                continue
+            shifts = [" ".join(str(c[0]).split()).lower() for c in shifts_row[1:]]
+            sizes: list[str | None] = []
+            for text, span in header[1:]:
+                sizes.extend([EMODAL_SIZES.get(" ".join(str(text).upper().split()))] * max(int(span), 1))
+            if len(sizes) != len(shifts):  # colspans not reported: each size has two shifts
+                sizes = []
+                for text, _span in header[1:]:
+                    sizes.extend([EMODAL_SIZES.get(" ".join(str(text).upper().split()))] * 2)
+            start = table.index(shifts_row) + 1
+            for cells in table[start:]:
+                if not cells:
+                    continue
+                terminal_id = emodal_terminal(str(cells[0][0]))
+                if not terminal_id:
+                    continue
+                for index, (text, _span) in enumerate(cells[1:]):
+                    if index >= len(sizes) or index >= len(shifts):
+                        break
+                    shift = "1st" if shifts[index].startswith("1st") else "2nd" if shifts[index].startswith("2nd") else None
+                    status = emodal_status(str(text))
+                    if sizes[index] and shift and status:
+                        rows.append({"date": date, "shift": shift, "line": line, "size": sizes[index],
+                                     "status": status, "terminal": terminal_id})
+    return rows
+
+
+def _emodal_date(page) -> str:
+    from datetime import datetime as _dt
+
+    try:
+        shown = page.locator('input[name="date"]').first.input_value(timeout=3000)
+        return _dt.strptime(shown.strip(), "%m/%d/%Y").strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def _emodal_wait_for_day(page, log) -> str:
+    """Wait until the day's answer is on screen: line sections, or eModal's
+    "No Instructions Available". Returns "lines" or "none"."""
+    lines = page.locator('[id^="LineName_"]')
+    empty = page.get_by_text("No Instructions Available", exact=False)
+    for _ in range(90):  # up to 45 s
+        try:
+            if lines.count() > 0:
+                return "lines"
+            if empty.first.is_visible():
+                return "none"
+        except Exception:
+            pass
+        page.wait_for_timeout(500)
+    log(f"empty return instructions: no answer at {(page.url or '').split('?', 1)[0]} ({page.title()!r})")
+    raise RuntimeError("Empty Return Instructions showed neither lines nor 'No Instructions Available'")
+
+
+def read_emodal_returns(page, log=print, days: int = 2, on_day=None) -> list[tuple[str, list[dict]]]:
+    """Open Empty Return Instructions for Port of LALB on `page` and read the
+    date shown plus the following days (eModal's next-day arrow).
+
+    Returns [(date, rows)] per day; a day eModal shows as "No Instructions
+    Available" has no rows. `on_day(date, count)` is called while each day is
+    on screen (for a screenshot). eModal may pass through its sign-in
+    (sso.emodal.com / sso.cargosprint.com) on the way, so wait for the address
+    to come back. `log` gets progress lines (no values typed by the user).
+    """
+
+    def where() -> str:
+        return (page.url or "").split("?", 1)[0]
+
+    if "ViewEmptyReturnInst" not in (page.url or ""):
+        page.goto(EMODAL_RETURN_URL, wait_until="domcontentloaded", timeout=60000)
+    try:
+        page.wait_for_url("**/ViewEmptyReturnInst**", timeout=45000)
+    except Exception:
+        log(f"empty return instructions: still at {where()} ({page.title()!r})")
+        raise RuntimeError(f"eModal did not open Empty Return Instructions (at {where()})")
+    try:
+        page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:
+        page.wait_for_timeout(2000)
+    port = page.locator("select").filter(has=page.locator("option", has_text="Port of LALB")).first
+    try:
+        port.wait_for(state="attached", timeout=20000)
+        chosen = port.evaluate("s => s.options[s.selectedIndex] ? s.options[s.selectedIndex].text : ''") or ""
+        if "LALB" not in chosen:
+            log(f"empty return instructions: port was {chosen!r}, choosing Port of LALB")
+            port.select_option(label="Port of LALB")
+            page.wait_for_timeout(3000)
+    except Exception as exc:
+        log(f"empty return instructions: no port list ({str(exc).splitlines()[0]})")
+
+    out: list[tuple[str, list[dict]]] = []
+    for day in range(max(days, 1)):
+        if day:
+            before = _emodal_date(page)
+            page.get_by_text("chevron_right", exact=True).first.click(timeout=10000)
+            for _ in range(40):  # the date box changes, then the data reloads
+                if _emodal_date(page) != before:
+                    break
+                page.wait_for_timeout(250)
+            page.wait_for_timeout(1500)
+        answer = _emodal_wait_for_day(page, log)
+        date = _emodal_date(page)
+        if not date:
+            from datetime import datetime as _dt
+
+            date = _dt.now().strftime("%Y-%m-%d")
+        rows = parse_emodal_returns(page.evaluate(READ_EMODAL_JS), date) if answer == "lines" else []
+        log(f"empty return instructions: {date}, " + (f"{len(rows)} rows" if answer == "lines" else "no instructions posted"))
+        if on_day is not None:
+            on_day(date, len(rows) if answer == "lines" else None)
+        out.append((date, rows))
+    return out
+
+
 READERS = {"its": read_its, "trapac": read_trapac, "apm": read_apm}
 
 
@@ -366,6 +562,35 @@ def _self_test() -> None:
     assert parse_trapac_blocks(jan, today=_date(2026, 12, 30))[0]["date"] == "2027-01-02"
 
 
+def _self_test_emodal() -> None:
+    assert emodal_terminal("ITSITS Shift Legend: 1st Shift: 07:00 - 17:00") == "its"
+    assert emodal_terminal("Total Terminals Intl LLC") == "tti"
+    assert emodal_terminal("PIER A") == "piera"
+    assert emodal_terminal("Pacific Container Terminal") == "pct"
+    assert emodal_terminal("TraPac LLC-Los Angeles") == "trapac"
+    assert emodal_terminal("Everport Terminal Services") == "ets"
+    assert emodal_terminal("Unknown Place") is None
+    sizes = ["20' RF", "20' STD", "40' STD", "40' HC", "45' HC"]
+    table = [
+        [["", 1]] + [[s, 2] for s in sizes] + [["NOTES", 1]],
+        [["Terminal", 1]] + [[x, 1] for x in ["1st Shift", "2nd Shift"] * len(sizes)],
+        [["ITSITS Shift Legend: 1st Shift: 07:00 - 17:00", 1]]
+        + [[v, 1] for v in ["CLOSED", "CLOSED", "OPEN", "CLOSED", "DUAL ONLY", "OPEN", "CLOSED", "CLOSED", "OPEN", "OPEN"]],
+        [["Nowhere", 1]] + [["OPEN", 1]] * 10,
+    ]
+    rows = parse_emodal_returns([{"line": "CMDU", "tables": [table]}], "2026-11-14")
+    assert len(rows) == 8, rows  # reefer skipped, unknown terminal skipped
+    assert rows[0] == {"date": "2026-11-14", "shift": "1st", "line": "CMA CGM", "size": "twenty",
+                       "status": "receiving", "terminal": "its"}, rows[0]
+    assert rows[2]["status"] == "dual_only" and rows[2]["size"] == "forty"
+    assert rows[-1]["size"] == "forty_five" and rows[-1]["shift"] == "2nd"
+    # Same table without colspans: sizes still line up two shifts each.
+    flat = [[[c[0], 1] for c in r] for r in table]
+    assert parse_emodal_returns([{"line": "CMDU", "tables": [flat]}], "2026-11-14") == rows
+    # Unknown line codes are kept as shown.
+    assert parse_emodal_returns([{"line": "BAL", "tables": [table]}], "2026-11-14")[0]["line"] == "BAL"
+
+
 def _self_test_apm() -> None:
     assert _apm_line("CMA-CGM + USL+ ANL") == "CMA CGM"
     assert _apm_line("MAERSK LINE") == "Maersk"
@@ -378,6 +603,7 @@ def _self_test_apm() -> None:
 
 if __name__ == "__main__":
     _self_test_apm()
+    _self_test_emodal()
     _self_test()
     print("ok")
     sys.exit(0)

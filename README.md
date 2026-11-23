@@ -66,6 +66,12 @@ once.
   solve any captcha and sign in yourself. It also never overwrites a field
   you've started typing in, and it fills each sign-in page once, so a field
   you clear stays clear.
+- **Two-step sign-ins (eModal):** eModal's sign-in (`sso.emodal.com`) asks
+  for the Username first, with **NEXT**, then moves to a CargoSprint sign-in
+  page (`sso.cargosprint.com`) with the Username already in it and the
+  password. The browser fills the Username, you press NEXT, it fills the
+  password (only when the Username there is your saved one), and you press
+  Sign in.
 - **Checking and copying:** each saved login shows its ID, with **Copy ID**,
   and the password as dots.
   - **Show** displays the password for 30 seconds. It hides sooner if you
@@ -236,6 +242,15 @@ Other terminals still go on the Receiving screen by hand for now:
   pictures (appointment release times, empty receiving and gate weeks), in
   `screenshots/tti/schedule_<date>_<time>.png`. It can't be read into rows
   without text recognition, so enter TTI's rows by hand from the picture.
+- **eModal** (sign-in needed) has **Empty Return Instructions**
+  (`availability.emodal.com/ViewEmptyReturnInst`): for Port of LALB, every
+  line × eModal terminal × size × 1st/2nd shift as OPEN or CLOSED. Each time
+  you sign in to eModal (and on **Capture receiving now** while it's signed
+  in), the desk opens it in a new tab, reads 20' STD, 40' STD, 40' HC and
+  45' HC for ITS, TTI, PCT, Pier A, ETS and TraPac into the receiving
+  board, and saves a whole-screen screenshot as
+  `screenshots/emodal/empty_return_instructions_<date>_<time>.png`. Line
+  codes eModal uses that the desk doesn't know (e.g. BAL) are kept as shown.
 - YTI's page has no table.
 - ETS refuses automated requests to its public page. Sign in to ETSLink
   instead.

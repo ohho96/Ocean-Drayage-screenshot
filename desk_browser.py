@@ -16,7 +16,10 @@ Two ways in:
   screenshot of the whole screen with the browser's address bar and the
   computer clock, plus the full page as <name>_page.png, both stamped with the
   time taken (see ``screen_evidence``), e.g. a terminal's empty receiving page after sign-in),
-  "auto_capture" (turn the after-sign-in screenshot on or off) and "close".
+  "auto_capture" (turn the after-sign-in screenshot on or off),
+  "read_receiving" (eModal: read Empty Return Instructions for every eModal
+  terminal into receiving rows, published as "receiving", plus a screenshot;
+  also done after each eModal sign-in) and "close".
 
   With ``--auto-capture``, the page is saved automatically a few seconds
   after each sign-in (also after signing in again when a session expired).
@@ -81,7 +84,7 @@ TERMINALS = {
     # One eModal browser for every terminal that books there (ETS, ITS, PCT,
     # Pier A, TTI, TraPac); the user picks the terminal inside eModal. The
     # per-terminal eModal ids below are kept for the CLI and old .env files.
-    "emodal": {"url_key": "EMODAL_URL", "fallback": "https://www.emodal.com/"},
+    "emodal": {"url_key": "EMODAL_URL", "fallback": "https://ecp2.emodal.com/login"},
     # ITS and ETS: their own sites (receiving information) plus eModal (appointments).
     "its_tms": {"url_key": "ITS_TMS_URL", "fallback": "https://tms.itslb.com/tms2/Account/Login"},
     "its_emodal": {"url_key": "ITS_APPT_URL", "fallback": "https://www.emodal.com/"},
@@ -196,7 +199,16 @@ FILL_SELECTORS = {
     "etslink": ('input[name="PI_LOGIN_ID"]', 'input[name="PI_PASSWORD"]'),
 }
 
+# Sign-in pages that ask for the ID first and the password on a second page
+# (eModal: sso.emodal.com, Username + NEXT, then sso.cargosprint.com with the
+# ID already filled and the password). The ID field on the first page:
+USERNAME_FIRST = {
+    "emodal": 'input#Username',
+}
+
 # Marks the ID and password fields of the first visible login form in a frame.
+# Returns "both", "pass" (a password field but no ID field, as on the second
+# page of a two-step sign-in) or false.
 MARK_LOGIN_JS = """() => {
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
     && getComputedStyle(el).visibility !== 'hidden';
@@ -212,10 +224,10 @@ MARK_LOGIN_JS = """() => {
     if (el === pass) break;
     if (kinds.includes((el.getAttribute('type') || '').toLowerCase()) && visible(el) && !el.disabled && !el.readOnly) user = el;
   }
-  if (!user) return false;
-  user.setAttribute('data-desk-user', '1');
   pass.setAttribute('data-desk-pass', '1');
-  return true;
+  if (!user) return 'pass';
+  user.setAttribute('data-desk-user', '1');
+  return 'both';
 }"""
 
 
@@ -249,10 +261,13 @@ def load_login(account: str) -> tuple[str, str] | None:
 def fill_login(page, terminal_id: str) -> str | None:
     """Fill the saved login into a visible sign-in form. Never submits.
 
-    Returns "filled", "kept" (a form is there but the user already typed in
-    it, or no login is saved), or None (no sign-in form found yet).
+    Returns "filled" (ID and password, or the password on the second page of a
+    two-step sign-in), "filled_user" (the ID on the first page of a two-step
+    sign-in; the user presses Next), "kept" (a form is there but the user
+    already typed in it, or no login is saved), or None (no sign-in form yet).
     """
-    login = load_login(account_for(terminal_id))
+    account = account_for(terminal_id)
+    login = load_login(account)
     for frame in page.frames:
         try:
             user_field = pass_field = None
@@ -262,15 +277,41 @@ def fill_login(page, terminal_id: str) -> str | None:
                 p = frame.locator(f"{known[1]}:visible").first
                 if u.count() and p.count():
                     user_field, pass_field = u, p
-            if user_field is None and frame.evaluate(MARK_LOGIN_JS):
-                user_field = frame.locator("[data-desk-user]").first
-                pass_field = frame.locator("[data-desk-pass]").first
             if user_field is None:
+                found = frame.evaluate(MARK_LOGIN_JS)
+                if found == "both":
+                    user_field = frame.locator("[data-desk-user]").first
+                    pass_field = frame.locator("[data-desk-pass]").first
+                elif found == "pass":
+                    # Second page of a two-step sign-in: only the password.
+                    field = frame.locator("[data-desk-pass]").first
+                    if login is None or field.input_value():
+                        return "kept"
+                    field.fill(login[1])
+                    return "filled"
+            if user_field is None:
+                first = USERNAME_FIRST.get(account)
+                if first:
+                    field = frame.locator(f"{first}:visible").first
+                    if field.count():
+                        if login is None or field.input_value():
+                            return "kept"
+                        field.fill(login[0])
+                        return "filled_user"
                 continue
             if login is None:
                 return "kept"
-            if user_field.input_value() or pass_field.input_value():
+            if pass_field.input_value():
                 return "kept"
+            typed = user_field.input_value().strip()
+            if typed:
+                # The site carried the ID over from an earlier step (eModal
+                # -> sso.cargosprint.com): fill only the password. Any other
+                # text is the user's, so leave the form alone.
+                if typed.lower() != login[0].strip().lower():
+                    return "kept"
+                pass_field.fill(login[1])
+                return "filled"
             user_field.fill(login[0])
             pass_field.fill(login[1])
             return "filled"
@@ -370,6 +411,16 @@ def write_inspect_answer(terminal_id: str, answer: dict) -> None:
     temporary.replace(path)
 
 
+# Public home pages of sign-in sites: being here means not signed in.
+PUBLIC_HOSTS = {"www.emodal.com", "emodal.com"}
+
+
+def is_emodal(terminal_id: str) -> bool:
+    """Browsers that open eModal (the shared one and the older per-terminal ids)."""
+    entry = TERMINALS.get(terminal_id) or {}
+    return "emodal.com" in str(entry.get("fallback", ""))
+
+
 LOGIN_URL_HINTS = ("login", "signin", "sign-in", "sign_in", "/auth", "logon")
 PROBE_SECONDS = 3.0
 # Wait after a sign-in before the automatic screenshot, so the landing page
@@ -395,6 +446,10 @@ def login_state(page, terminal_id: str, start_url: str, seen_online: bool) -> st
         return "needs_login" if not seen_online else "online"
     url = (page.url or "").lower()
     if any(hint in url for hint in LOGIN_URL_HINTS):
+        return "needs_login"
+    # A public home page with a Login button (no password field) is not signed in.
+    host = url.split("://", 1)[-1].split("/", 1)[0]
+    if host in PUBLIC_HOSTS:
         return "needs_login"
     # Still on the page we opened and never signed in: not signed in yet.
     if not seen_online and url.rstrip("/") == start_url.lower().rstrip("/"):
@@ -423,6 +478,8 @@ class Session:
         self.status = "starting"
         self.message = "Opening the browser."
         self.results: list[dict] = []
+        # Receiving-board rows read from the site (eModal Empty Return Instructions).
+        self.receiving: list[dict] = []
         self.date = ""
         self.shift = ""
         self.login = "needs_login"
@@ -447,6 +504,7 @@ class Session:
         message: str | None = None,
         results: list[dict] | None = None,
         bump: bool = False,
+        receiving: list[dict] | None = None,
     ) -> None:
         if status is not None:
             self.status = status
@@ -454,6 +512,8 @@ class Session:
             self.message = message
         if results is not None:
             self.results = results
+        if receiving is not None:
+            self.receiving = receiving
         if bump:
             self.rev += 1
         shift = self.shift if self.shift in {"1st", "2nd"} else None
@@ -469,6 +529,7 @@ class Session:
             "date": self.date,
             "shift": shift,
             "results": self.results,
+            "receiving": self.receiving,
             "capture": self.last_capture,
             "capture_reason": self.capture_reason,
             "auto_capture": self.auto_capture,
@@ -541,21 +602,97 @@ class Session:
         if saved:
             pages = "page" if saved == 1 else "pages"
             self.publish(message=f"Signed in. Saved {saved} {pages} to screenshots/{self.terminal_id}.")
+        if is_emodal(self.terminal_id):
+            self.read_receiving(context)
+
+    def read_receiving(self, context) -> None:
+        """eModal: read Empty Return Instructions (every eModal terminal) into
+        receiving rows, and save it as whole-screen evidence."""
+        from schedules import read_emodal_returns
+
+        def log(line: str) -> None:
+            print(f"{datetime.now():%H:%M:%S} {line}", flush=True)
+
+        page = None
+        saved_any = []
+
+        def shoot(date: str, count) -> None:
+            try:
+                # Open every line's panel so the page copy shows all of them.
+                page.evaluate("() => document.querySelectorAll('[id^=\"Line_div\"]').forEach(d => d.classList.add('in'))")
+            except Exception:
+                pass
+            folder = SHOTS / self.terminal_id
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = folder / f"empty_return_instructions_{date.replace('-', '')}_{stamp}.png"
+            saved, _whole = screen_evidence(page, path, self.terminal_id)
+            saved_any.append(saved)
+
+        try:
+            page = context.new_page()
+            days = read_emodal_returns(page, log, days=2, on_day=shoot)
+            rows = [row for _date, day_rows in days for row in day_rows]
+            if saved_any:
+                self.last_capture = saved_any[-1]
+                self.capture_reason = "receiving"
+            parts = []
+            for date, day_rows in days:
+                names = sorted({row["terminal"].upper() for row in day_rows})
+                parts.append(f"{date}: {len(day_rows)} rows ({', '.join(names)})" if day_rows else f"{date}: nothing posted")
+            self.publish(
+                message="eModal empty return instructions. " + "; ".join(parts) + ".",
+                receiving=rows,
+                bump=True,
+            )
+        except Exception as exc:
+            reason = str(exc).splitlines()[0]
+            log(f"empty return instructions failed: {reason}")
+            if page is not None:
+                # Keep a picture of what the tab showed, to see why.
+                try:
+                    folder = SHOTS / self.terminal_id
+                    folder.mkdir(parents=True, exist_ok=True)
+                    shot = folder / f"empty_return_instructions_failed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                    page.screenshot(path=str(shot), full_page=True)
+                    log(f"empty return instructions: saved {shot.name}")
+                except Exception:
+                    pass
+            self.publish(message=f"Could not read eModal empty return instructions: {reason}")
+        finally:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
 
     def try_fill(self, page) -> None:
         """Fill the saved login once per sign-in page load."""
-        key = (id(page), page.url)
+        # Two-step sign-ins can keep the same address for both pages, so the
+        # key also notes whether a password field is showing.
+        try:
+            has_password = page.locator('input[type="password"]:visible').count() > 0
+        except Exception:
+            has_password = False
+        key = (id(page), page.url, has_password)
         if key == self.fill_key:
             return
         outcome = fill_login(page, self.terminal_id)
         if outcome is None:
             return
         self.fill_key = key
+        host = (page.url or "").split("://", 1)[-1].split("/", 1)[0]
+        # Outcome only, never a value: goes to data/browsers/<terminal>.log.
+        print(f"{datetime.now():%H:%M:%S} sign-in fill on {host}: {outcome}", flush=True)
         name = ACCOUNT_NAMES[account_for(self.terminal_id)]
-        if outcome == "filled":
+        if outcome == "filled_user":
+            self.message = f"Saved {name} ID filled in. Press Next; the password is filled on the next page."
+        elif outcome == "filled":
             self.message = f"Saved {name} login filled in. Solve any captcha and press Sign in."
         elif load_login(account_for(self.terminal_id)) is None:
             self.message = f"No saved {name} login. Sign in by hand or add it under Logins."
+        else:
+            self.message = f"Saved {name} login not filled: the sign-in field already has text. Clear it and reload the page to fill it."
 
     def probe(self, pages, current) -> None:
         """Refresh tab addresses and sign-in state; publish as a heartbeat."""
@@ -607,6 +744,10 @@ def normalize_container(raw: str) -> str:
 def env_url(terminal_id: str, table: dict | None = None) -> str:
     spec = (table or TERMINALS)[terminal_id]
     value = os.getenv(spec["url_key"], "").strip()
+    host = value.split("://", 1)[-1].split("/", 1)[0].lower()
+    if table is None and host in PUBLIC_HOSTS:
+        # An older .env pointing at a public home page: open the sign-in instead.
+        return spec["fallback"]
     return value or spec["fallback"]
 
 
@@ -1095,6 +1236,12 @@ def serve(terminal_id: str, session_id: str, auto_capture: bool = False) -> int:
                     write_inspect_answer(terminal_id, answer)
                 if action == "capture":
                     session.capture(current)
+                if action == "read_receiving":
+                    if session.login != "online":
+                        session.publish(message="Sign in to eModal first, then read receiving.")
+                    elif is_emodal(terminal_id):
+                        session.read_receiving(context)
+                    last_probe = 0.0
                 if action == "auto_capture":
                     session.auto_capture = bool(command.get("on"))
                     if not session.auto_capture:
@@ -1238,6 +1385,21 @@ def _self_test() -> None:
             assert stamp_image(shot, lines)
             with Image.open(shot) as stamped:
                 assert stamped.width == 800 and stamped.height > 300
+
+    assert is_emodal("emodal") and is_emodal("its_emodal") and not is_emodal("apm")
+
+    class Landing:
+        url = "https://www.emodal.com/?rf=sp"
+
+        def locator(self, selector):
+            return type("L", (), {"count": lambda _self: 0})()
+
+    assert login_state(Landing(), "emodal", "", True) == "needs_login"
+    os.environ["EMODAL_URL"] = "https://www.emodal.com/"
+    assert env_url("emodal") == TERMINALS["emodal"]["fallback"]
+    os.environ["EMODAL_URL"] = "https://ecp2.emodal.com/somewhere"
+    assert env_url("emodal") == "https://ecp2.emodal.com/somewhere"
+    del os.environ["EMODAL_URL"]
 
     assert SCREEN_BLOCKED.startswith("Whole-screen screenshots are blocked")
     assert isinstance(clock_warning(), str)

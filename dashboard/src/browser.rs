@@ -28,6 +28,8 @@ pub struct ImportBatch {
     pub date: String,
     pub shift: Option<Shift>,
     pub results: Vec<Shot>,
+    /// Receiving-board rows the site published (eModal), each with its terminal.
+    pub receiving: Vec<ScheduleRow>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -59,6 +61,9 @@ struct SessionFile {
     shift: Option<Shift>,
     #[serde(default)]
     results: Vec<Shot>,
+    /// Receiving rows read from the site; rows this build can't read are skipped.
+    #[serde(default)]
+    receiving: Vec<serde_json::Value>,
     #[serde(default)]
     capture: String,
     /// "after_sign_in" for the automatic screenshot, "manual" for Save page.
@@ -296,6 +301,11 @@ impl BrowserManager {
     }
 
     /// Save the page the browser is on as a full-page screenshot.
+    /// eModal: read Empty Return Instructions into receiving rows.
+    pub fn read_receiving(&mut self, terminal_id: &str) -> Result<(), String> {
+        self.write_command(terminal_id, serde_json::json!({ "action": "read_receiving" }))
+    }
+
     pub fn capture(&mut self, terminal_id: &str) -> Result<(), String> {
         self.write_command(terminal_id, serde_json::json!({ "action": "capture" }))
     }
@@ -366,12 +376,18 @@ impl BrowserManager {
                 }
                 if file.rev != slot.last_rev {
                     slot.last_rev = file.rev;
-                    if !file.results.is_empty() {
+                    let receiving: Vec<ScheduleRow> = file
+                        .receiving
+                        .into_iter()
+                        .filter_map(|row| serde_json::from_value(row).ok())
+                        .collect();
+                    if !file.results.is_empty() || !receiving.is_empty() {
                         batches.push(ImportBatch {
                             terminal_id: slot.terminal_id.clone(),
                             date: file.date,
                             shift: file.shift,
                             results: file.results,
+                            receiving,
                         });
                     }
                 }
@@ -506,6 +522,9 @@ pub struct ScheduleRow {
     pub line: String,
     pub size: BoxSize,
     pub status: ReceiveStatus,
+    /// Which terminal the row is for, when one page covers several (eModal).
+    #[serde(default)]
+    pub terminal: String,
 }
 
 #[derive(Debug)]
@@ -599,6 +618,20 @@ fn parse_shot_output(stdout: &[u8], stderr: &[u8]) -> Result<ShotResult, String>
 mod tests {
     use super::{parse_shot_output, BrowserSlot, BrowserState};
     use crate::model::{BoxSize, ReceiveStatus, Shift};
+
+    #[test]
+    fn schedule_row_reads_optional_terminal() {
+        let row: super::ScheduleRow = serde_json::from_str(
+            r#"{"date":"2026-11-14","shift":"1st","line":"CMA CGM","size":"forty","status":"receiving","terminal":"its"}"#,
+        )
+        .unwrap();
+        assert_eq!(row.terminal, "its");
+        let plain: super::ScheduleRow = serde_json::from_str(
+            r#"{"date":"2026-11-14","shift":"2nd","line":"ONE","size":"twenty","status":"dual_only"}"#,
+        )
+        .unwrap();
+        assert!(plain.terminal.is_empty());
+    }
 
     #[test]
     fn reads_screenshot_path_from_json_line() {
